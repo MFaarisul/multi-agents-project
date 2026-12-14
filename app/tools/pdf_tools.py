@@ -13,7 +13,6 @@ import matplotlib.pyplot as plt
 from fpdf import FPDF
 from fpdf.fonts import FontFace
 
-from app.core.utils import strip_gateway_noise
 
 OUTPUT_DIR = os.environ.get("PDF_OUTPUT_DIR", os.path.join(tempfile.gettempdir(), "reports"))
 
@@ -38,7 +37,6 @@ _MD_BOLD = re.compile(r"\*\*(.+?)\*\*")
 _MD_HEADING = re.compile(r"^#{1,6}\s*", re.MULTILINE)
 _MD_TABLE_LINE = re.compile(r"^\s*\|.*\|\s*$", re.MULTILINE)
 _MD_SEPARATOR_ROW = re.compile(r"^\s*\|[\s:\-|]+\|\s*$", re.MULTILINE)
-_FORMAT_LABELS = re.compile(r"^\s*(concise_text|markdown_table)\s*:\s*$", re.MULTILINE | re.IGNORECASE)
 # LLMs sometimes echo the section titles we add ourselves — drop them so
 # headings are not duplicated.
 _ECHOED_HEADINGS = re.compile(
@@ -48,15 +46,12 @@ _ECHOED_HEADINGS = re.compile(
 
 def _clean(text: str) -> str:
     """Sanitize LLM output for PDF rendering: strip markdown artifacts,
-    gateway-injected notice lines, echoed section titles, and characters
-    DejaVu cannot display."""
+    echoed section titles, and characters DejaVu cannot display."""
     t = text or ""
     t = _MD_BOLD.sub(r"\1", t)
     t = _MD_HEADING.sub("", t)
     t = _MD_SEPARATOR_ROW.sub("", t)
     t = _MD_TABLE_LINE.sub("", t)
-    t = _FORMAT_LABELS.sub("", t)
-    t = strip_gateway_noise(t)
     t = _ECHOED_HEADINGS.sub("", t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return _UNSAFE_CHARS.sub("", t).strip()
@@ -102,26 +97,52 @@ def _section_break(pdf: FPDF) -> None:
     pdf.ln(3)
 
 
-def render_bar_chart(
-    labels: List[str],
-    values: List[float],
-    title: str = "Chart",
-    filename: Optional[str] = None,
-) -> str:
-    """Render a simple bar chart to a PNG file and return its absolute path."""
+_SERIES_COLORS = ("#2F5296", "#E07B39", "#3A9E6F")
+
+
+def render_chart(spec: dict, rows: List[dict]) -> Optional[str]:
+    """Render a ChartSpec (bar, horizontal_bar, line, area, pie) to a PNG
+    and return its path; kpi and table specs have no image (returns None)."""
+    kind, x, ys = spec.get("type"), spec.get("x"), spec.get("y") or []
+    if kind in ("kpi", "table") or not x or not ys or not rows:
+        return None
+    rows = rows[:25]
+    labels = [str(r.get(x, "")) for r in rows]
     _ensure_output_dir()
-    if filename is None:
-        fd, filename = tempfile.mkstemp(suffix=".png", dir=OUTPUT_DIR)
-        os.close(fd)
-    else:
-        filename = os.path.join(OUTPUT_DIR, filename)
+    fd, filename = tempfile.mkstemp(suffix=".png", dir=OUTPUT_DIR)
+    os.close(fd)
 
     fig, ax = plt.subplots(figsize=(7, 3.5))
-    ax.bar(labels, values, color="#4F81BD")
-    ax.set_title(title)
-    ax.set_ylabel("Value")
-    plt.xticks(rotation=20, ha="right", fontsize=8)
-    plt.yticks(fontsize=8)
+    if kind == "pie":
+        ax.pie([float(r.get(ys[0]) or 0) for r in rows], labels=labels, autopct="%1.0f%%",
+               colors=plt.cm.Blues_r([i / max(len(rows), 1) for i in range(len(rows))]),
+               textprops={"fontsize": 8})
+        ax.axis("equal")
+    else:
+        width = 0.8 / len(ys)
+        positions = range(len(labels))
+        for i, col in enumerate(ys):
+            values = [float(r.get(col) or 0) for r in rows]
+            color = _SERIES_COLORS[i % len(_SERIES_COLORS)]
+            if kind in ("line", "area"):
+                ax.plot(labels, values, color=color, label=col, linewidth=2)
+                if kind == "area":
+                    ax.fill_between(labels, values, color=color, alpha=0.15)
+            elif kind == "horizontal_bar":
+                ax.barh([p + i * width for p in positions], values, height=width, color=color, label=col)
+            else:
+                ax.bar([p + i * width for p in positions], values, width=width, color=color, label=col)
+        if kind == "horizontal_bar":
+            ax.set_yticks([p + width * (len(ys) - 1) / 2 for p in positions], labels, fontsize=8)
+            ax.invert_yaxis()
+        elif kind == "bar":
+            ax.set_xticks([p + width * (len(ys) - 1) / 2 for p in positions], labels)
+        plt.xticks(rotation=20, ha="right", fontsize=8)
+        plt.yticks(fontsize=8)
+        ax.spines[["top", "right"]].set_visible(False)
+        if len(ys) > 1:
+            ax.legend(fontsize=8, frameon=False)
+    ax.set_title(spec.get("title") or "", fontsize=10)
     plt.tight_layout()
     fig.savefig(filename, dpi=150)
     plt.close(fig)

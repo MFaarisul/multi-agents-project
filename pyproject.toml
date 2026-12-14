@@ -27,12 +27,14 @@ dependencies = [
     "docling>=2.25.0,<2.31.0",
     "docling-core[chunking]>=2.32.0,<2.45.0",
     "sentence-transformers>=3.0",
+    "stopwordsiso>=0.7.1",
     "easyocr>=1.7",
     "fpdf2>=2.8.0",
     "matplotlib>=3.8.0",
     "pydantic>=2.6.0",
     "pydantic-settings>=2.2.0",
     "python-dotenv>=1.0.0",
+    "PyYAML>=6.0",
     # Declared directly (they are transitive deps of docling/sentence-transformers)
     # so that [tool.uv.sources] can route them to the CPU-only index. Without
     # this, the lock resolves CUDA torch + ~2-3GB of NVIDIA wheels.

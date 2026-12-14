@@ -41,7 +41,9 @@ async def node(state: SystemState) -> dict:
     # Text channel: over-fetch so the image records that still ride in the
     # hybrid ranking can't displace text chunks (3 kept). Image matches come
     # from a dedicated dense channel on captions.
-    raw = query_vector_store.invoke({"query": user_query, "n_results": 6})
+    # ainvoke runs the blocking retrieval (model inference, HTTP) in a worker
+    # thread, so concurrent requests (e.g. dashboard queries) are not stalled.
+    raw = await query_vector_store.ainvoke({"query": user_query, "n_results": 6})
     payload = json.loads(raw)
 
     results = payload.get("results", []) if payload.get("status") == "success" else []

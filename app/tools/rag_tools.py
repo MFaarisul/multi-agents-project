@@ -1,18 +1,18 @@
 import json
-import os
 import re
 import threading
+from functools import lru_cache
 
 import chromadb
 from langchain_core.tools import tool
 from rank_bm25 import BM25Okapi
 from sentence_transformers import CrossEncoder, SentenceTransformer
+from stopwordsiso import stopwords
 
 from app.core.config import settings
 from app.schemas.tools import RAGQueryInput
 
 
-EMBED_MODEL_ID = "BAAI/bge-small-en-v1.5"
 RERANK_MODEL_ID = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: " #BGE models expect this instruction prefix on the QUERY (check the docs)
 
@@ -21,26 +21,30 @@ CANDIDATES_PER_RETRIEVER = 10
 RRF_K = 60  # standard RRF smoothing constant (Cormack et al., 2009)
 IMAGE_TOP_K = 3
 
-_STOPWORDS = frozenset(
-    "a an the is are was were be been being of to in on at for with and or not it "
-    "its this that these those as by from for into about over under between".split()
-)
+_STOPWORDS = stopwords("en")
 
 
-def _tokenize(text: str) -> list[str]:
-    return [t for t in re.findall(r"[a-z0-9]+", text.lower()) if t not in _STOPWORDS]
+# Models load on first retrieval, not at import time (keeps app start-up and
+# unit tests independent of model downloads).
+@lru_cache
+def _embed_model() -> SentenceTransformer:
+    return SentenceTransformer(settings.embed_model)
 
-_embed_model = SentenceTransformer(EMBED_MODEL_ID)
-_reranker = CrossEncoder(RERANK_MODEL_ID)
+
+@lru_cache
+def _reranker() -> CrossEncoder:
+    return CrossEncoder(RERANK_MODEL_ID)
 
 
 _bm25_cache: dict = {"count": None, "index": None, "ids": [], "docs": [], "metas": []}
 _bm25_lock = threading.Lock()
 
 
+def _tokenize(text: str) -> list[str]:
+    return [t for t in re.findall(r"[a-z0-9]+", text.lower()) if t not in _STOPWORDS]
+
+
 def _get_bm25_state(collection):
-    """In-process BM25 index over the collection's chunks, refreshed when the
-    collection size changes. Production scaling path: OpenSearch/Elasticsearch."""
     total = collection.count()
     with _bm25_lock:
         if _bm25_cache["count"] == total and _bm25_cache["index"] is not None:
@@ -55,18 +59,13 @@ def _get_bm25_state(collection):
 
 
 def _get_collection():
-    client = chromadb.HttpClient(
-        host=os.getenv("CHROMA_HOST", settings.chroma_host),
-        port=int(os.getenv("CHROMA_PORT", settings.chroma_port)),
-    )
+    client = chromadb.HttpClient(host=settings.chroma_host, port=settings.chroma_port)
     return client.get_collection(name=settings.chroma_collection)
 
 
 # --- Retrieval stages ---------------------------------------------------------
-
-
 def _query_embedding(query: str) -> list[float]:
-    return _embed_model.encode(
+    return _embed_model().encode(
         BGE_QUERY_PREFIX + query, normalize_embeddings=True
     ).tolist()
 
@@ -148,7 +147,7 @@ def _rrf_fuse(rankings: list[list[dict]]) -> list[dict]:
 
 def _rerank(query: str, candidates: list[dict]) -> list[dict]:
     pairs = [(query, c["doc"]) for c in candidates]
-    scores = _reranker.predict(pairs)
+    scores = _reranker().predict(pairs)
     for cand, score in zip(candidates, scores):
         cand["rerank_score"] = float(score)
     return sorted(candidates, key=lambda x: x["rerank_score"], reverse=True)

@@ -12,3 +12,8 @@ venv/
 # OS / editor
 .DS_Store
 .git/
+
+# Built separately (frontend/Dockerfile) / not needed in the Python image
+frontend/
+.opencode/
+temp_storage/

@@ -106,6 +106,16 @@ services:
       - LLM_MODEL=${LLM_MODEL}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
 
+  frontend:
+    build:
+      context: ./frontend
+    container_name: dashboard_ui
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    depends_on:
+      - app
+
 volumes:
   pgdata:
   chroma_data:

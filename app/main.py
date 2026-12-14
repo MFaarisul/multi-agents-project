@@ -4,16 +4,12 @@ import os
 import time
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import (
-    FileResponse,
-    JSONResponse,
-    RedirectResponse,
-    StreamingResponse,
-)
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from langchain_core.messages import HumanMessage
 
+from app.api.dashboard import router as dashboard_router
 from app.core.trace import LLMTraceHandler
-from app.graph import get_app_graph
+from app.graph import NODES, get_app_graph
 from app.schemas import MessageRequest, MessageResponse
 from app.tools.pdf_tools import OUTPUT_DIR
 
@@ -28,7 +24,8 @@ if not logging.getLogger().handlers:
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Multi-Agent Enterprise Intelligence System")
+app = FastAPI(title="Apex Dynamics — Multi-Agent Analytics")
+app.include_router(dashboard_router)
 
 # Ingested document images, mounted read-only into this container (mimics an
 # S3 bucket prefix). Images are SERVED from here — never copied.
@@ -39,18 +36,66 @@ def _image_urls(names: list[str]) -> list[str]:
     return [f"/api/v1/rag-images/{os.path.basename(n)}" for n in names or []]
 
 
+def _initial_state(payload: MessageRequest) -> dict:
+    """New turn: append the message and reset every per-turn field, so stale
+    values from earlier turns on this thread never leak into this answer."""
+    return {
+        "messages": [HumanMessage(content=payload.message)],
+        "user_query": payload.message,
+        "thread_id": payload.thread_id,
+        "dashboard_context": payload.dashboard_context.model_dump(mode="json")
+        if payload.dashboard_context
+        else None,
+        "intent": "analytics",
+        "output_mode": "concise_text",
+        "requires_sql_data": False,
+        "requires_rag_context": False,
+        "dashboard_actions": [],
+        "business_rules": None,
+        "retrieved_docs": None,
+        "retrieved_images": [],
+        "sql_strategy": None,
+        "semantic_query": None,
+        "ignored_filters": [],
+        "executed_sql": None,
+        "retrieved_data": None,
+        "sql_error_count": 0,
+        "insights": None,
+        "follow_up_questions": [],
+        "chart_spec": None,
+        "final_response": None,
+        "pdf_file_path": None,
+    }
+
+
+def _response(thread_id: str, state: dict) -> MessageResponse:
+    return MessageResponse(
+        status="completed",
+        thread_id=thread_id,
+        intent=state.get("intent"),
+        final_response=state.get("final_response"),
+        output_mode=state.get("output_mode"),
+        pdf_file_path=state.get("pdf_file_path"),
+        executed_sql=state.get("executed_sql"),
+        sql_strategy=state.get("sql_strategy"),
+        semantic_query=state.get("semantic_query"),
+        ignored_filters=state.get("ignored_filters") or [],
+        data=(state.get("retrieved_data") or [])[:100] or None,
+        chart_spec=state.get("chart_spec"),
+        insights=state.get("insights"),
+        follow_up_questions=state.get("follow_up_questions") or [],
+        dashboard_actions=state.get("dashboard_actions") or [],
+        images=_image_urls(state.get("retrieved_images") or []) or None,
+    )
+
+
+def _sse(payload: dict) -> str:
+    return f"data: {json.dumps(payload, default=str)}\n\n"
+
+
 @app.get("/", include_in_schema=False)
 async def root():
     return RedirectResponse(url="/docs")
-
-NODE_NAMES = {
-    "supervisor",
-    "smalltalk",
-    "qa_rag",
-    "supervisor_evaluator",
-    "text_to_sql",
-    "synthesis",
-}
 
 
 @app.get("/api/v1/health")
@@ -73,8 +118,7 @@ async def get_rag_image(filename: str):
 @app.get("/api/v1/reports/{filename}")
 async def download_report(filename: str):
     """Download a generated PDF report (persisted on the host volume)."""
-    # Path-traversal guard: strip any directory components.
-    safe = os.path.basename(filename)
+    safe = os.path.basename(filename)  # path-traversal guard
     if not safe.endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF reports can be downloaded.")
     path = os.path.join(OUTPUT_DIR, safe)
@@ -85,110 +129,59 @@ async def download_report(filename: str):
 
 @app.post("/api/v1/chat/stream")
 async def stream_query(payload: MessageRequest):
-    user_query = payload.message
+    """SSE stream: node lifecycle events (live agent trace), early
+    dashboard_actions / images events, then the full 'completed' result."""
     thread_id = payload.thread_id
-
-    # Per-request execution trace (stages + LLM calls + tools) -> docker logs
     trace = LLMTraceHandler()
     t0 = time.perf_counter()
-
-    # LangGraph execution context tied to persistent thread_id
     config = {"configurable": {"thread_id": thread_id}, "callbacks": [trace]}
-
-    # Append new turn to conversation history
-    # Per-turn reset: stale values from earlier turns on this thread must not
-    # leak into this response (e.g. executed_sql from a previous SQL question).
-    input_state = {
-        "messages": [HumanMessage(content=user_query)],
-        "user_query": user_query,
-        "thread_id": thread_id,
-        "output_mode": "concise_text",
-        "requires_sql_data": False,
-        "requires_rag_context": False,
-        "sql_error_count": 0,
-        "business_rules": None,
-        "retrieved_docs": None,
-        "retrieved_images": [],
-        "retrieved_data": None,
-        "executed_sql": None,
-        "pdf_file_path": None,
-        "generated_charts": None,
-    }
-
     graph = await get_app_graph()
 
     async def event_generator():
         try:
             async for event in graph.astream_events(
-                input_state, config=config, version="v2"
+                _initial_state(payload), config=config, version="v2"
             ):
-                event_type = event.get("event")
-                node_name = event.get("name")
+                kind, name = event.get("event"), event.get("name")
+                if name not in NODES or kind not in ("on_chain_start", "on_chain_end"):
+                    continue
+                if kind == "on_chain_start":
+                    yield _sse({"status": "node_started", "node": name})
+                    continue
+                yield _sse({"status": "node_completed", "node": name})
+                output = event.get("data", {}).get("output") or {}
+                if not isinstance(output, dict):
+                    continue
+                if name == "supervisor" and output.get("dashboard_actions"):
+                    yield _sse({"status": "dashboard_actions", "actions": output["dashboard_actions"]})
+                elif name == "qa_rag" and output.get("retrieved_images"):
+                    yield _sse({"status": "images", "images": _image_urls(output["retrieved_images"])})
 
-                if (
-                    event_type == "on_chain_start"
-                    and node_name in NODE_NAMES
-                ):
-                    yield f"data: {json.dumps({'status': 'node_started', 'node': node_name, 'thread_id': thread_id})}\n\n"
-                elif event_type == "on_chain_end" and node_name == "qa_rag":
-                    images = (event.get("data", {}).get("output") or {}).get(
-                        "retrieved_images"
-                    ) or []
-                    if images:
-                        yield f"data: {json.dumps({'status': 'images', 'images': _image_urls(images)})}\n\n"
-                elif event_type == "on_chain_end" and node_name in ("synthesis", "smalltalk"):
-                    output = event.get("data", {}).get("output", {})
-                    yield f"data: {json.dumps({'status': 'completed', 'result': output})}\n\n"
+            final = await graph.aget_state(config)
+            yield _sse({"status": "completed", "result": _response(thread_id, final.values).model_dump()})
             trace.log_summary(time.perf_counter() - t0)
         except Exception as e:
             logger.exception("SSE stream failed")
-            yield f"data: {json.dumps({'status': 'error', 'message': str(e)})}\n\n"
+            yield _sse({"status": "error", "message": str(e)})
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/v1/chat/invoke", response_model=MessageResponse)
 async def invoke_query(payload: MessageRequest):
-    """Non-streaming convenience endpoint that returns the final state."""
-    user_query = payload.message
-    thread_id = payload.thread_id
-
+    """Non-streaming endpoint that returns the final state."""
     trace = LLMTraceHandler()
     t0 = time.perf_counter()
-
-    config = {"configurable": {"thread_id": thread_id}, "callbacks": [trace]}
-    # Per-turn reset: stale values from earlier turns on this thread must not
-    # leak into this response (e.g. executed_sql from a previous SQL question).
-    input_state = {
-        "messages": [HumanMessage(content=user_query)],
-        "user_query": user_query,
-        "thread_id": thread_id,
-        "output_mode": "concise_text",
-        "requires_sql_data": False,
-        "requires_rag_context": False,
-        "sql_error_count": 0,
-        "business_rules": None,
-        "retrieved_docs": None,
-        "retrieved_images": [],
-        "retrieved_data": None,
-        "executed_sql": None,
-        "pdf_file_path": None,
-        "generated_charts": None,
-    }
-
+    config = {"configurable": {"thread_id": payload.thread_id}, "callbacks": [trace]}
     graph = await get_app_graph()
     try:
-        result = await graph.ainvoke(input_state, config=config)
+        result = await graph.ainvoke(_initial_state(payload), config=config)
         trace.log_summary(time.perf_counter() - t0)
-        return MessageResponse(
-            status="completed",
-            thread_id=thread_id,
-            final_response=result.get("final_response"),
-            output_mode=result.get("output_mode"),
-            pdf_file_path=result.get("pdf_file_path"),
-            executed_sql=result.get("executed_sql"),
-            images=_image_urls(result.get("retrieved_images") or []) or None,
-        )
+        return _response(payload.thread_id, result)
     except Exception:
         logger.exception("invoke_query failed")
         return JSONResponse(

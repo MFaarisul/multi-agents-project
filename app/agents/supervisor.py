@@ -1,66 +1,124 @@
 from __future__ import annotations
 
-from langchain_core.messages import SystemMessage, trim_messages
-from langchain_openai import ChatOpenAI
+import json
 
+from langchain_core.messages import AIMessage, SystemMessage, trim_messages
+from langgraph.graph import END
+
+from app.core.llm import structured
 from app.core.state import SystemState
-from app.core.config import settings
-from app.schemas.decisions import SupervisorDecision
+from app.dashboard.widgets import FILTER_DIMENSIONS, WIDGET_IDS, render_widget_catalog
+from app.schemas.decisions import DashboardAction, SupervisorDecision
+from app.semantic.models import load_model
 
-
-llm = ChatOpenAI(
-    model=settings.llm_model,
-    temperature=0,
-    api_key=settings.llm_api_key,
-    base_url=settings.llm_base_url,
+OFF_TOPIC_REPLY = (
+    "I'm the **Apex Dynamics analytics assistant** — I answer questions about the "
+    "company's data and documents, and I can drive this dashboard. Try:\n"
+    "- *What is our MRR by plan tier?*\n"
+    "- *Show the revenue trend for Germany*\n"
+    "- *What does our refund policy say about Enterprise customers?*"
 )
-structured_llm = llm.with_structured_output(SupervisorDecision, method="function_calling")
 
+SYSTEM_PROMPT = """You are the Supervisor of a multi-agent analytics assistant for Apex Dynamics,
+embedded next to a live business dashboard. Classify the latest user message.
 
-SYSTEM_PROMPT = """You are the Supervisor Agent in an Enterprise AI Analytics engine.
-Analyze the user's intent based on the query and conversation history.
+Capabilities behind you:
+- Document retrieval (RAG): corporate glossary, refund policy, marketing guidelines,
+  governance policy, org structure, revenue report figures/charts.
+- SQL database: customers, subscriptions, orders, refunds, marketing campaigns, activity log.
+- Dashboard control: set filters, reset filters, focus a widget.
 
-Available capabilities:
-- Document retrieval (RAG): corporate glossary, refund policy, marketing
-  guidelines, governance policy, org structure, revenue report figures/charts
-- SQL database: customers, subscriptions, orders, refunds, marketing campaigns
+Dashboard widgets:
+{widgets}
 
-Decide:
-1. Does this query need unstructured document/glossary context? (requires_rag_context)
-2. Does this query need structured SQL data from the database? (requires_sql_data)
-3. What output format suits the request?
-   - concise_text: quick factual or conversational answers
-   - markdown_table: when the user wants data in a table or breakdown
-   - pdf_report: when the user explicitly asks for a "report" or detailed document
+Dashboard filters (use only these values):
+{filters}
+- date_from / date_to: ISO dates
 
-Note: SQL queries also benefit from RAG context (domain rules, glossary).
-If neither is needed, it's a general Q&A question.
-Greetings, small talk, tests ("test", "hello"), thanks, and general light
-conversation are general Q&A: set both requires_rag_context and
-requires_sql_data to False.
+Current dashboard state: {dashboard_context}
+
+Rules:
+- intent=dashboard_control only when the message just asks to change/navigate the dashboard
+  ("filter to Germany", "reset filters", "show me the refunds chart"). Fill dashboard_actions
+  and a one-sentence reply.
+- intent=analytics for any question about the business, its data, metrics or documents. Set
+  requires_sql_data and/or requires_rag_context. If the user ALSO asks to change the dashboard
+  ("filter the dashboard to Canada and tell me the revenue"), include dashboard_actions too.
+- intent=off_topic for greetings, small talk, thanks, or anything unrelated to Apex Dynamics.
+- set_filters only lists the filters that change; "also include X" means current values + X.
+- Use the conversation history to resolve follow-ups ("and for Canada?").
 """
+
+
+def _filter_catalog() -> str:
+    model = load_model()
+    return "\n".join(
+        f"- {d}: {', '.join(map(str, model.dimensions[d].allowed_values))}"
+        for d in FILTER_DIMENSIONS
+    )
+
+
+def _clean_actions(actions: list[DashboardAction]) -> list[dict]:
+    """Drop unknown widgets and invalid filter values the model may produce."""
+    model = load_model()
+    cleaned = []
+    for action in actions:
+        if action.type == "focus_widget":
+            if action.widget_id in WIDGET_IDS:
+                cleaned.append({"type": "focus_widget", "widget_id": action.widget_id})
+        elif action.type == "reset_filters":
+            cleaned.append({"type": "reset_filters"})
+        elif action.type == "set_filters":
+            filters: dict = {}
+            for dim in FILTER_DIMENSIONS:
+                values = getattr(action, dim)
+                if values:  # [] means "leave unchanged"
+                    allowed = {str(v).lower(): v for v in model.dimensions[dim].allowed_values}
+                    filters[dim] = [allowed[v.lower()] for v in values if v.lower() in allowed]
+            for key in ("date_from", "date_to"):
+                if getattr(action, key) is not None:
+                    filters[key] = getattr(action, key).isoformat()
+            if filters:
+                cleaned.append({"type": "set_filters", "filters": filters})
+    return cleaned
 
 
 async def supervisor_node(state: SystemState) -> dict:
     messages = trim_messages(
         state.get("messages", []),
-        max_tokens=50,
+        max_tokens=20,
         strategy="last",
         token_counter=len,
         start_on="human",
     )
+    system = SYSTEM_PROMPT.format(
+        widgets=render_widget_catalog(),
+        filters=_filter_catalog(),
+        dashboard_context=json.dumps(state.get("dashboard_context") or {}),
+    )
+    decision: SupervisorDecision = await structured(SupervisorDecision).ainvoke(
+        [SystemMessage(content=system)] + messages
+    )
 
-    prompt = [SystemMessage(content=SYSTEM_PROMPT)] + messages
-    decision = await structured_llm.ainvoke(prompt)
-
-    return {
+    update: dict = {
+        "intent": decision.intent,
         "requires_sql_data": decision.requires_sql_data,
-        "requires_rag_context": decision.requires_rag_context,
+        # Every analytics question gets document context (glossary, rules).
+        "requires_rag_context": decision.requires_rag_context or decision.intent == "analytics",
         "output_mode": decision.output_mode,
+        "dashboard_actions": _clean_actions(decision.dashboard_actions),
     }
+
+    # Terminal intents answer here: no agent call needed.
+    if decision.intent == "off_topic":
+        update["final_response"] = OFF_TOPIC_REPLY
+    elif decision.intent == "dashboard_control":
+        update["final_response"] = decision.reply or "Done — the dashboard is updated."
+    if decision.intent != "analytics":
+        update["output_mode"] = "concise_text"
+        update["messages"] = [AIMessage(content=update["final_response"])]
+    return update
 
 
 def route(state: SystemState) -> str:
-    if state.get("requires_rag_context") or state.get("requires_sql_data"):
-        return "qa_rag"
-    return "smalltalk"
+    return "qa_rag" if state.get("intent") == "analytics" else END

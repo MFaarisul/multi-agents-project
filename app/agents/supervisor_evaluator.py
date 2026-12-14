@@ -1,19 +1,11 @@
 from __future__ import annotations
 
 from langchain_core.messages import SystemMessage
-from langchain_openai import ChatOpenAI
 
-from app.core.config import settings
+from app.core.history import format_history
+from app.core.llm import structured
 from app.core.state import SystemState
 from app.schemas.decisions import EvaluatorDecision
-
-llm = ChatOpenAI(model=settings.llm_model, temperature=0, api_key=settings.llm_api_key, base_url=settings.llm_base_url)
-
-
-# Function-calling mode: the decision arrives on the tool_calls channel,
-# immune to gateway-injected notice lines / reasoning text in content.
-# (The gateway ignores response_format — langchain's default method.)
-structured_llm = llm.with_structured_output(EvaluatorDecision, method="function_calling")
 
 
 EVALUATOR_PROMPT = """You are the Supervisor Evaluator in an Enterprise AI Analytics engine.
@@ -31,6 +23,9 @@ Guidelines:
   the org chart"), set requires_sql_data=False — figures are delivered as
   retrieved images, not database rows.
 
+Recent conversation (to resolve follow-ups):
+{history}
+
 User query:
 {query}
 
@@ -44,8 +39,12 @@ async def node(state: SystemState) -> dict:
     query = state["user_query"]
     rag_context = state.get("business_rules") or "None"
 
-    prompt = EVALUATOR_PROMPT.format(query=query, rag_context=rag_context)
-    decision = await structured_llm.ainvoke([SystemMessage(content=prompt)])
+    prompt = EVALUATOR_PROMPT.format(
+        query=query,
+        rag_context=rag_context,
+        history=format_history(state.get("messages", [])),
+    )
+    decision = await structured(EvaluatorDecision).ainvoke([SystemMessage(content=prompt)])
 
     return {
         "requires_sql_data": decision.requires_sql_data,
