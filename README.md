@@ -1,235 +1,201 @@
-# Multi-Agent Enterprise Intelligence System
+# Apex Dynamics: Multi-Agent Analytics
 
-A LangGraph-powered multi-agent analytics platform that combines structured SQL
-analysis, unstructured RAG document search (ChromaDB), and multi-format response
-generation (text, Markdown, PDF) behind a FastAPI streaming gateway.
+A LangGraph multi-agent system behind a live business dashboard. You ask a
+question in the chat in the bottom-right corner, and a team of agents works
+on it:
 
-## Architecture
+- They route the question and retrieve the relevant corporate documents.
+- They query Postgres through a **governed semantic layer**.
+- They analyse the result and choose a chart.
+- They write the answer, and can **drive the dashboard** (set filters, focus
+  widgets).
+
+The dashboard and the agents compute every metric from the same
+definitions, so the numbers always match.
 
 ```
-                           ┌─────────────────────────────┐
-                           │ Supervisor (LLM router)     │
-                           │ prompt JSON (no tool calls) │
-                           └──────────────┬──────────────┘
-                                          │
-              ┌───────────────────────────┴───────────────────────────┐
-              ▼ (rag or sql)                                          ▼ (neither)
-   ┌──────────────────────┐                                ┌──────────────────────┐
-   │  qa_rag (agent)      │                                │ smalltalk (agent)    │
-   │  ChromaDB retrieval  │                                │  direct LLM answer   │
-   └──────────┬───────────┘                                └──────────┬───────────┘
-              │                                                       │
-              ▼                                                       ▼
-   ┌──────────────────────────┐                                       END
-   │ Supervisor Evaluator     │
-   │ (LLM re-judge)           │
-   └──────┬─────────────┬─────┘
-          │             │
-    SQL_NEEDED    RAG_SUFFICIENT
-          ▼             │
-   ┌──────────────┐     │
-   │ text_to_sql  │     │
-   │ (agent)      │     │
-   └──────┬───────┘     │
-          ▼             ▼
-   ┌─────────────────────────┐
-   │ synthesis (agent)       │
-   │ Text | Markdown | PDF   │
-   └────────────┬────────────┘
-                ▼
-   ┌───────────────────────────┐
-   │ PostgresSaver Checkpoint  │
-   │ (state persistent memory) │
-   └───────────────────────────┘
+React dashboard + chat  ──SSE──►  FastAPI  ──►  LangGraph agents  ──►  Postgres (data + checkpoints)
+        ▲                                             │                 ChromaDB (documents)
+        └──── dashboard_actions (filters / focus) ◄───┘
 ```
 
-### Routing
+## The agent graph
 
-**3 agents** — `smalltalk` + `qa_rag` (the conversational agent in two nodes), `text_to_sql`,
-`synthesis` — plus **2 LLM routers**: `supervisor` and `supervisor_evaluator`.
+```
+supervisor ─┬─ off_topic ──────────► END   (fixed scope reply, no answer generated)
+            ├─ dashboard_control ──► END   (dashboard actions + one-line confirmation)
+            └─ analytics ─► qa_rag ─► supervisor_evaluator ─┬─► text_to_sql ─┬─► insight ───────┐
+                                                            │                └─► visualization ─┴─► synthesis ─► END
+                                                            └──────────────────────────────────────► synthesis
+```
 
-- **Supervisor** decides initial intent by returning a JSON object declared in
-  its prompt (`SupervisorDecision`): `requires_rag_context`, `requires_sql_data`,
-  and `output_mode`. No hardcoded keyword lists — all routing decisions come
-  from typed LLM output, parsed and validated with Pydantic.
-- **`qa_rag`** retrieves corporate documents from ChromaDB and stores them as
-  context; it does not generate the final answer. Retrieval is **hybrid**:
-  dense (BGE embeddings) + sparse (BM25) candidates fused with Reciprocal Rank
-  Fusion (k=60), then re-scored by a cross-encoder reranker
-  (`cross-encoder/ms-marco-MiniLM-L-6-v2`). Retrieval scores flow through the
-  chunk metadata.
-- **Supervisor Evaluator** re-judges after retrieval with the prompt-declared
-  JSON decision (`EvaluatorDecision`): if the retrieved RAG context
-  already answers the query, it routes to `synthesis` and skips SQL entirely
-  (course-correction of the supervisor's pre-retrieval guess).
-- **`smalltalk`** is terminal: small talk, light conversation, and platform guidance — answered directly from conversation
-  history, bypassing synthesis.
-- The PostgresSaver checkpointer persists the full conversation state after each
-  super-step, enabling multi-turn thread memory.
+| Node | Role |
+|---|---|
+| **supervisor** | Classifies intent (`analytics`, `dashboard_control`, `off_topic`) and picks the output mode (text, table or PDF). It also emits validated **dashboard actions** (set or reset filters, focus a widget) and knows the current dashboard state. |
+| **qa_rag** | Hybrid retrieval over the corporate documents: dense BGE plus BM25, fused with RRF, then re-scored by a cross-encoder. Figures are matched separately through their VLM-written captions. |
+| **supervisor_evaluator** | Reads the retrieved context and decides whether SQL is still needed. A policy or definition question skips the database entirely. |
+| **text_to_sql** | Works **semantic layer first**. The LLM expresses the question as a metric query, and Python compiles it into SQL the same way every time. Questions the layer can't express (row-level lists, churn, CLV) fall back to free-form SQL with the same catalog as context, plus self-correction. |
+| **insight** ∥ | Computes statistics in Python (totals, shares, period-over-period change, z-score outliers), then an LLM narrates *those numbers*: a headline, insights, anomalies and 3 follow-up questions. |
+| **visualization** ∥ | The LLM proposes a `ChartSpec`. Python checks it against the real result (columns exist, y is numeric, time on x means a line, pies have ≤ 6 slices) and repairs it or falls back to a heuristic chart. |
+| **synthesis** | Writes the final markdown answer, grounded in the data and the insights. Attaches a table or a PDF report (chart included) when the output mode asks for one. |
 
-### Semantic image retrieval
+`insight` and `visualization` run **in parallel** (LangGraph fan-out/fan-in)
+whenever the query returned rows. The `PostgresSaver` checkpointer keeps
+conversation memory per `thread_id`, so follow-ups like *"and for Canada?"*
+resolve against earlier turns.
 
-Document figures are **first-class retrievable items**, not chunk by-products:
+## Semantic layer
 
-1. **Ingestion** — Docling extracts each figure to `temp_storage/rag_images/`,
-   then a vision model (`LLM_VLM_MODEL`, e.g. `haiku-4.5`) writes a factual
-   caption. The caption is embedded with the same BGE model and stored as its
-   own Chroma record (`type: "image"`, `image_file` basename, source, page).
-   If captioning fails, ingestion falls back to the image's page text.
-2. **Retrieval** — captions compete in the same hybrid pipeline (dense + BM25
-   → RRF → cross-encoder), so images match the *meaning* of the query, not a
-   chunk position. `qa_rag` adaptively surfaces the top 2-3 image hits.
-3. **Serving** — files are streamed straight from the mounted folder (never
-   copied): `GET /api/v1/rag-images/{filename}`. The chat response carries an
-   `images` array of these URLs; `/chat/stream` emits an `images` SSE event
-   right after retrieval.
+[`app/semantic/semantic_model.yaml`](app/semantic/semantic_model.yaml) is the
+single source of truth for business metrics. It is modelled on MetricFlow and
+the definitions come from the corporate glossary.
 
-### Response format
+- **Entities**: the 6 tables, with **many-to-one joins only**. Fan-out double
+  counting (e.g. revenue joined through subscriptions) cannot happen,
+  because the compiler never builds that join.
+- **Dimensions**: country, segment, plan tier, statuses, refund reason,
+  channel, quarter and so on, each with its allowed values. The LLM's
+  filter values are validated and normalised against these lists
+  (`"germany"` becomes `'Germany'`), and anything else is rejected.
+- **Metrics**: `revenue`, `order_count`, `avg_order_value`, `mrr`,
+  `active_customers`, `active_subscriptions`, `refund_amount`,
+  `refund_rate` (ratio), `new_customers`, `marketing_spend`,
+  `budget_utilization` (ratio) and more. Each one has its default filters,
+  time dimension and display format.
 
-Every `final_response` is **markdown** — clients must render markdown. Key
-numbers are bolded; multi-fact answers may use short bullet lists. Retrieved
-figures are referenced inline at the exact spot they belong via
-`![Figure](/api/v1/rag-images/<file>)` links (substituted server-side from
-exact-match markers — hallucinated links are impossible), and are also listed
-in the response's `images` array and the stream's `images` SSE event for
-programmatic clients. PDF report bodies receive a plain-text version, so
-markdown symbols never reach the rendered document.
+[`compiler.py`](app/semantic/compiler.py) turns a `SemanticQuery` (metrics,
+dimensions, filters, time grain, date range, order, limit) into a single
+read-only `SELECT`:
 
-**Two storage engines:**
-- **PostgreSQL 16** (`analytics_db`) — structured domain data, LangGraph state
-  checkpoints via `PostgresSaver`.
-- **ChromaDB** (`chroma_db`) — dense embeddings for unstructured corporate
-  documents (RAG). Cosine distance, persistent volume.
+- Ratio metrics and metrics from different tables are compiled as CTEs and
+  joined on the shared dimensions.
+- A filter that cannot apply to a metric (e.g. country on marketing spend)
+  is skipped and **reported** back, never silently dropped.
 
-## Read-Only Security
+The dashboard API, the chat agent and the tests all use this same compiler.
 
-SQL injection / mutation risk is blocked at two independent layers:
+## Dashboard and chat
 
-1. **Role sandboxing** — `agent_readonly` user has `SELECT`-only privileges
-   (enforced in `resources/sql/init_db.sql`).
-2. **Transaction enforcement** — driver sets
+`frontend/` is built with React, Vite, TypeScript, Tailwind and Recharts.
+
+- **Dashboard**
+  - KPI tiles and 7 charts. The widgets are declared on the backend
+    ([`app/dashboard/widgets.py`](app/dashboard/widgets.py)), and each one
+    is a semantic query plus a chart spec.
+  - Global filters (country, segment, plan tier, date range) re-query every
+    widget. A widget shows a note when a filter does not apply to its
+    metric.
+  - Hover a widget to see its compiled SQL.
+- **Chat**
+  - Streams a **live agent trace** (Supervisor → Retrieval → Evaluator →
+    Text-to-SQL → Insight ∥ Visualization → Synthesis).
+  - Each answer comes with an inline chart, an insights card, follow-up
+    question chips, and the SQL with a `semantic layer` or `free-form`
+    badge.
+  - **Pin to dashboard**: semantic answers become live widgets that follow
+    the filters. Free-form answers are pinned as snapshots.
+  - **Drives the dashboard**: *"filter to Germany and SMB"*, *"reset the
+    filters"* and *"show me the refunds chart"* all work. The current
+    filters are sent with every question, so *"what's driving revenue
+    here?"* means the current view.
+
+## Read-only security
+
+SQL mutation risk is blocked at three independent layers:
+
+1. **Statement guardrails**: only `SELECT`/`WITH` is allowed, and
+   mutating keywords are rejected before anything runs.
+2. **Role sandboxing**: the `agent_readonly` user has `SELECT`-only
+   privileges (see `resources/sql/init_db.sql`).
+3. **Transaction enforcement**: the driver sets
    `default_transaction_read_only=on` and `statement_timeout=5000`.
 
-## Project Layout
+Semantic queries also never contain LLM-written SQL. Filter values are
+checked against allowed lists and escaped.
+
+## Project layout
 
 ```
-app/            FastAPI + LangGraph application
-  core/         Config (Pydantic settings) & SystemState
-  agents/       6 graph nodes:
-                  supervisor.py            LLM router (structured output)
-                  smalltalk.py             Small talk & light Q&A persona (terminal)
-                  qa_rag.py                ChromaDB retrieval (context phase)
-                  supervisor_evaluator.py  LLM re-judge after RAG (SQL vs RAG)
-                  text_to_sql.py           SQL generation + self-correction
-                  synthesis.py             Text | Markdown | PDF formatting
-  tools/        SQL, vector-retrieval, PDF tools
-  db/           psycopg connection pool
-ingestion/      Document ingestion pipeline (Docling parse → HybridChunker →
-                BAAI/bge-small-en-v1.5 embeddings → ChromaDB; images extracted
-                to temp_storage/rag_images/)
-resources/      Static project assets
-  rag/          Corporate documents for RAG ingestion (pdf/txt/md via Docling)
-  sql/          init_db.sql (schema + seed + readonly role; mounted into Postgres first boot)
-temp_storage/   Derived artifacts (local stand-in for S3; gitignored)
-  rag_images/   Images extracted from documents during ingestion
-  reports/      Generated PDF reports (downloadable via /api/v1/reports/{filename})
-tests/          Multi-turn memory & SQL guardrail tests
+app/
+  agents/      supervisor, qa_rag, supervisor_evaluator, text_to_sql,
+               insight, visualization, synthesis
+  semantic/    semantic_model.yaml, models (SemanticQuery), compiler, catalog
+  dashboard/   widget definitions + global-filter merging
+  api/         dashboard endpoints (/meta, /query)
+  core/        config, state, shared LLM, trace logging, history/tabular helpers
+  tools/       read-only SQL, hybrid RAG retrieval, PDF/chart rendering
+  graph.py     LangGraph wiring       main.py   FastAPI (chat SSE + invoke)
+frontend/      React dashboard + chat widget (nginx in Docker, proxies /api)
+ingestion/     Docling parse → VLM image captions → HybridChunker → BGE → ChromaDB
+resources/     RAG documents + init_db.sql (schema, seed data, read-only role)
+tests/         semantic compiler, agent logic, guardrails, live multi-turn
 ```
 
-## Quick Start
+## Quick start
 
-### 1. Configure environment
 ```bash
-cp .env.example .env
-# Edit .env: set LLM_API_KEY (and LLM_BASE_URL / LLM_MODEL if not using OpenAI)
-```
-
-### 2. Run everything with Docker (recommended)
-```bash
+cp .env.example .env          # set LLM_API_KEY / LLM_BASE_URL / LLM_MODEL
 docker compose up --build
 ```
 
-This boots PostgreSQL, ChromaDB, runs the ingestion worker once (seeds the
-vector store from `resources/rag/`), then launches FastAPI on `:8080`.
+| URL | What |
+|---|---|
+| http://localhost:3000 | Dashboard + chat |
+| http://localhost:8080/docs | API docs |
 
-**Adding documents to RAG:** drop a file into `resources/rag/` (the folder is
-bind-mounted — no image rebuild needed), then rerun the worker:
-`docker compose run --rm ingestion_worker`. The vector collection is reset
-and re-ingested in full.
+Compose starts Postgres and ChromaDB, runs the ingestion worker once, then
+starts FastAPI and the dashboard.
 
-**Generated reports:** PDF reports persist on the host in
-`temp_storage/reports/` and are downloadable via
-`GET /api/v1/reports/{filename}` (the `pdf_file_path` in the API response
-contains the filename).
+To add a RAG document, drop it into `resources/rag/` and run
+`docker compose run --rm ingestion_worker`.
 
-### 3. Query the API (SSE stream)
-```bash
-curl -N -X POST http://localhost:8080/api/v1/chat/stream \
-  -H "Content-Type: application/json" \
-  -d '{"message": "What is our total revenue from completed orders?", "thread_id": "sess-1"}'
-```
-
-## Local Development (without Docker)
+### Local development
 
 ```bash
-pip install -e ".[dev]"
-# Start Postgres + ChromaDB (e.g. via docker compose up db vector_db)
-python -m ingestion.pipeline      # seed vector store
+uv sync --extra dev
+docker compose up -d db vector_db
+python -m ingestion.pipeline
 uvicorn app.main:app --reload --port 8080
-pytest -q
+cd frontend && npm install && npm run dev      # http://localhost:5173 (proxies /api)
 ```
 
-Logs are plain text via the stdlib `logging` module; set `LOG_LEVEL=DEBUG`
-(default `INFO`) in `.env` to increase verbosity.
+### Tests
 
-Every request emits an execution trace to the logs — per-node durations with
-their LLM calls and tool runs, plus a total:
+```bash
+uv run pytest -q                               # offline: compiler, routing, insight stats, chart validation, graph fan-out
+RUN_LIVE_TESTS=1 uv run pytest tests/test_multi_turn.py   # needs Postgres + LLM
+```
 
-```
-INFO [trace] supervisor: 2.31s [LLM glm-5.2: 2.13s]
-INFO [trace] qa_rag: 0.42s [TOOL query_vector_store: 0.38s]
-INFO [trace] supervisor_evaluator: 5.91s [LLM glm-5.2: 5.87s]
-INFO [trace] text_to_sql: 2.52s [LLM glm-5.2: 2.48s | TOOL execute_read_only_sql: 0.06s]
-INFO [trace] synthesis: 4.60s [LLM glm-5.2: 4.59s]
-INFO [trace] input -> supervisor (2.31s) -> qa_rag (0.42s) -> supervisor_evaluator (5.91s) -> text_to_sql (2.52s) -> synthesis (4.60s) -> output | total 15.76s
-```
+`tests/test_sql_guardrails.py` needs the Postgres container running.
 
 ## API
 
-### `POST /api/v1/chat/stream`
-Server-Sent Events stream of graph node lifecycle + final result.
+| Endpoint | Description |
+|---|---|
+| `POST /api/v1/chat/stream` | SSE: `node_started` / `node_completed`, `dashboard_actions`, `images`, then `completed` with the full result |
+| `POST /api/v1/chat/invoke` | Same result as JSON |
+| `GET /api/v1/dashboard/meta` | Widgets, metric labels/formats, filter options |
+| `POST /api/v1/dashboard/query` | `{query: SemanticQuery, filters}` → `{rows, sql, ignored_filters}` |
+| `GET /api/v1/reports/{file}` | Download a generated PDF report |
+| `GET /api/v1/rag-images/{file}` | Serve a retrieved document figure |
+
+Chat request:
+
 ```json
-{ "message": "...", "thread_id": "session-id" }
+{ "message": "MRR by plan tier", "thread_id": "sess-1",
+  "dashboard_context": { "filters": { "country": ["Germany"] } } }
 ```
 
-Node lifecycle events fire for every node start (`supervisor`, `smalltalk`,
-`qa_rag`, `supervisor_evaluator`, `text_to_sql`, `synthesis`). The
-`completed` event fires from whichever node produced the final answer —
-`smalltalk` (light conversation) or `synthesis` (RAG/SQL paths).
+The chat result contains:
 
-### `POST /api/v1/chat/invoke`
-Non-streaming endpoint returning the final state as JSON.
-```json
-{ "message": "Total revenue by country", "thread_id": "sess-1" }
+- `final_response` (markdown) and `output_mode`
+- `data`, `chart_spec`, `insights` and `follow_up_questions`
+- `executed_sql`, `sql_strategy` (`semantic` or `freeform`),
+  `semantic_query` and `ignored_filters`
+- `dashboard_actions`, `images` and `pdf_file_path`
+
+Every request logs a per-node trace. Parallel branches are shown in brackets:
+
 ```
-Response:
-```json
-{
-  "status": "completed",
-  "thread_id": "sess-1",
-  "final_response": "...",
-  "output_mode": "markdown_table",
-  "pdf_file_path": null,
-  "executed_sql": "SELECT ..."
-}
+INFO [trace] input -> supervisor (2.1s) -> qa_rag (0.4s) -> supervisor_evaluator (1.8s) -> text_to_sql (2.6s) -> [insight (2.2s) ∥ visualization (1.4s)] -> synthesis (3.0s) -> output | total 12.3s
 ```
-
-> **Note:** the output format (`concise_text` / `markdown_table` /
-> `pdf_report`) is decided dynamically by the supervisor LLM based on query
-> intent — it is not set by the client.
->
-> **Memory:** reuse the same `thread_id` across calls to continue the same
-> conversation; a new `thread_id` starts a fresh chat.
-
-### `GET /api/v1/health`
-Liveness probe.

@@ -1,0 +1,300 @@
+# Apex Dynamics semantic layer.
+#
+# Single source of truth for business metrics: the dashboard API and the
+# text-to-SQL agent both compile queries from this file, so a number shown on
+# a dashboard tile and the same number quoted by the chatbot always agree.
+#
+# Joins are declared many-to-one only (child -> parent). The compiler follows
+# them in that direction exclusively, which makes fan-out double counting
+# (e.g. revenue joined through subscriptions) impossible by construction.
+
+entities:
+  customers:
+    table: customers
+    primary_key: customer_id
+    description: One row per customer account.
+    columns:
+      customer_id: integer primary key
+      full_name: text
+      email: text
+      country: text
+      segment: "text: Enterprise | SMB | Consumer"
+      created_at: timestamptz, signup time
+
+  subscriptions:
+    table: subscriptions
+    primary_key: subscription_id
+    description: Recurring plans. A customer can hold several subscriptions.
+    columns:
+      subscription_id: integer primary key
+      customer_id: integer -> customers
+      plan_tier: "text: Basic | Pro | Enterprise"
+      monthly_fee: numeric
+      status: "text: active | canceled | paused | past_due"
+      start_date: date
+      end_date: date, nullable
+    joins:
+      - to: customers
+        condition: subscriptions.customer_id = customers.customer_id
+
+  orders:
+    table: orders
+    primary_key: order_id
+    description: One-off purchases.
+    columns:
+      order_id: integer primary key
+      customer_id: integer -> customers
+      amount: numeric
+      order_status: "text: completed | pending | failed | refunded"
+      created_at: timestamptz, order time
+    joins:
+      - to: customers
+        condition: orders.customer_id = customers.customer_id
+
+  refunds:
+    table: refunds
+    primary_key: refund_id
+    description: Refunds issued against orders (the order is then marked 'refunded').
+    columns:
+      refund_id: integer primary key
+      order_id: integer -> orders
+      amount: numeric
+      reason: text
+      refunded_at: timestamptz
+    joins:
+      - to: orders
+        condition: refunds.order_id = orders.order_id
+
+  marketing_campaigns:
+    table: marketing_campaigns
+    primary_key: campaign_id
+    description: Campaign budget and spend. Not linked to customers or orders.
+    columns:
+      campaign_id: integer primary key
+      campaign_name: text
+      channel: "text: Google Ads | Meta | LinkedIn | Email | Organic"
+      budget: numeric
+      spent: numeric
+      quarter: "text: Q1 | Q2 | Q3 | Q4"
+      campaign_year: integer
+
+  customer_events:
+    table: customer_events
+    primary_key: event_id
+    description: Historical activity log derived from the tables above.
+    columns:
+      event_id: integer primary key
+      customer_id: integer -> customers
+      order_id: integer -> orders, nullable
+      event_type: "text: signup | subscription_started | order_placed | refund_issued"
+      event_date: timestamptz
+      amount: numeric, nullable
+      details: text
+    joins:
+      - to: customers
+        condition: customer_events.customer_id = customers.customer_id
+
+dimensions:
+  country:
+    entity: customers
+    column: country
+    description: Customer country.
+    allowed_values: [United States, Canada, United Kingdom, Germany, Australia, Indonesia]
+  segment:
+    entity: customers
+    column: segment
+    description: Customer segment.
+    allowed_values: [Enterprise, SMB, Consumer]
+  plan_tier:
+    entity: subscriptions
+    column: plan_tier
+    description: Subscription plan tier.
+    allowed_values: [Basic, Pro, Enterprise]
+  subscription_status:
+    entity: subscriptions
+    column: status
+    description: Subscription status.
+    allowed_values: [active, canceled, paused, past_due]
+  order_status:
+    entity: orders
+    column: order_status
+    description: Order status.
+    allowed_values: [completed, pending, failed, refunded]
+  refund_reason:
+    entity: refunds
+    column: reason
+    description: Reason recorded for a refund.
+    allowed_values: [Customer dissatisfaction, Accidental duplicate purchase, Billing error, Service downgrade]
+  channel:
+    entity: marketing_campaigns
+    column: channel
+    description: Marketing channel.
+    allowed_values: [Google Ads, Meta, LinkedIn, Email, Organic]
+  quarter:
+    entity: marketing_campaigns
+    column: quarter
+    description: Campaign quarter.
+    allowed_values: [Q1, Q2, Q3, Q4]
+  campaign_year:
+    entity: marketing_campaigns
+    column: campaign_year
+    type: number
+    description: Campaign year.
+    allowed_values: [2024, 2025, 2026]
+  event_type:
+    entity: customer_events
+    column: event_type
+    description: Activity log event type.
+    allowed_values: [signup, subscription_started, order_placed, refund_issued]
+
+time_dimensions:
+  order_date:
+    entity: orders
+    column: created_at
+  refund_date:
+    entity: refunds
+    column: refunded_at
+  signup_date:
+    entity: customers
+    column: created_at
+  subscription_start:
+    entity: subscriptions
+    column: start_date
+  event_date:
+    entity: customer_events
+    column: event_date
+
+metrics:
+  revenue:
+    label: Revenue
+    description: Recognized revenue, SUM(orders.amount) of completed orders.
+    entity: orders
+    agg: sum
+    expr: orders.amount
+    filters: ["orders.order_status = 'completed'"]
+    time_dimension: order_date
+    format: currency
+  order_count:
+    label: Orders
+    description: Number of orders of any status.
+    entity: orders
+    agg: count
+    expr: orders.order_id
+    time_dimension: order_date
+    format: number
+  avg_order_value:
+    label: Avg order value
+    description: Average amount of completed orders.
+    entity: orders
+    agg: avg
+    expr: orders.amount
+    filters: ["orders.order_status = 'completed'"]
+    time_dimension: order_date
+    format: currency
+  mrr:
+    label: MRR
+    description: Monthly recurring revenue, SUM(monthly_fee) of active subscriptions (paused and past_due excluded). Point-in-time snapshot.
+    entity: subscriptions
+    agg: sum
+    expr: subscriptions.monthly_fee
+    filters: ["subscriptions.status = 'active'"]
+    format: currency
+  active_customers:
+    label: Active customers
+    description: Distinct customers with at least one active subscription. Point-in-time snapshot.
+    entity: subscriptions
+    agg: count_distinct
+    expr: subscriptions.customer_id
+    filters: ["subscriptions.status = 'active'"]
+    format: number
+  active_subscriptions:
+    label: Active subscriptions
+    description: Number of subscriptions with status 'active'. Point-in-time snapshot.
+    entity: subscriptions
+    agg: count
+    expr: subscriptions.subscription_id
+    filters: ["subscriptions.status = 'active'"]
+    format: number
+  subscription_count:
+    label: Subscriptions
+    description: Number of subscriptions of any status, dated by start_date.
+    entity: subscriptions
+    agg: count
+    expr: subscriptions.subscription_id
+    time_dimension: subscription_start
+    format: number
+  refund_amount:
+    label: Refunded amount
+    description: SUM(refunds.amount).
+    entity: refunds
+    agg: sum
+    expr: refunds.amount
+    time_dimension: refund_date
+    format: currency
+  refund_count:
+    label: Refunds
+    description: Number of refunds issued.
+    entity: refunds
+    agg: count
+    expr: refunds.refund_id
+    time_dimension: refund_date
+    format: number
+  refund_rate:
+    label: Refund rate
+    description: Refunded amount divided by revenue for the same period and slice.
+    type: ratio
+    numerator: refund_amount
+    denominator: revenue
+    format: percent
+  new_customers:
+    label: New customers
+    description: Customers who signed up, dated by signup time.
+    entity: customers
+    agg: count
+    expr: customers.customer_id
+    time_dimension: signup_date
+    format: number
+  marketing_budget:
+    label: Marketing budget
+    description: SUM(marketing_campaigns.budget).
+    entity: marketing_campaigns
+    agg: sum
+    expr: marketing_campaigns.budget
+    format: currency
+  marketing_spend:
+    label: Marketing spend
+    description: SUM(marketing_campaigns.spent).
+    entity: marketing_campaigns
+    agg: sum
+    expr: marketing_campaigns.spent
+    format: currency
+  campaign_count:
+    label: Campaigns
+    description: Number of marketing campaigns.
+    entity: marketing_campaigns
+    agg: count
+    expr: marketing_campaigns.campaign_id
+    format: number
+  budget_utilization:
+    label: Budget utilization
+    description: Marketing spend divided by marketing budget.
+    type: ratio
+    numerator: marketing_spend
+    denominator: marketing_budget
+    format: percent
+  event_count:
+    label: Events
+    description: Number of activity-log events; combine with the event_type dimension (e.g. signups by month).
+    entity: customer_events
+    agg: count
+    expr: customer_events.event_id
+    time_dimension: event_date
+    format: number
+
+# Business rules the compiler cannot express; passed to the free-form SQL
+# fallback as context.
+notes:
+  - "Churn: a customer has churned when all of their subscriptions are 'canceled' or 'past_due' and no new subscription started within 30 days."
+  - "Customer Lifetime Value (CLV) per customer = SUM(completed orders.amount) + SUM(active subscriptions.monthly_fee) * 12."
+  - "Marketing campaigns are not linked to customers or orders; campaign ROI cannot be computed from this database."
+  - "A campaign is over budget when spent > budget."

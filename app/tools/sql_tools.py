@@ -1,5 +1,7 @@
 import json
 import re
+from datetime import date, datetime
+from decimal import Decimal
 
 from langchain_core.tools import tool
 from sqlalchemy import create_engine, text
@@ -36,31 +38,54 @@ _FORBIDDEN_RE = re.compile(
 )
 
 
-@tool("execute_read_only_sql", args_schema=SQLExecutionInput)
-def execute_read_only_sql(query: str) -> str:
-    """Executes SELECT queries against PostgreSQL database using read-only permissions."""
+class SQLGuardrailError(ValueError):
+    """The statement was rejected before reaching the database."""
+
+
+def validate_read_only(query: str) -> str:
+    """Return the cleaned statement, or raise SQLGuardrailError."""
     clean_sql = query.strip().rstrip(";")
 
-    lowered = clean_sql.lower()
-
     # Guardrail 1: only SELECT / WITH statements permitted.
-    if not lowered.startswith(("select", "with")):
-        return json.dumps(
-            {"error": "Security Restriction: Only SELECT or WITH queries permitted."}
-        )
+    if not clean_sql.lower().startswith(("select", "with")):
+        raise SQLGuardrailError("Security Restriction: Only SELECT or WITH queries permitted.")
 
     # Guardrail 2: reject mutating keywords as standalone words in the statement.
     match = _FORBIDDEN_RE.search(clean_sql)
     if match:
-        kw = match.group(1)
-        return json.dumps(
-            {"error": f"Security Restriction: '{kw}' statements are not permitted."}
+        raise SQLGuardrailError(
+            f"Security Restriction: '{match.group(1)}' statements are not permitted."
         )
+    return clean_sql
 
+
+def _jsonable(value):
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return value
+
+
+def run_read_only(query: str, max_rows: int = 100) -> list[dict]:
+    """Validate and execute a read-only query; returns at most max_rows rows.
+    Raises SQLGuardrailError or the database error."""
+    clean_sql = validate_read_only(query)
+    with engine.connect() as conn:
+        result = conn.execute(text(clean_sql))
+        return [
+            {k: _jsonable(v) for k, v in row._mapping.items()}
+            for row in result.fetchmany(max_rows)
+        ]
+
+
+@tool("execute_read_only_sql", args_schema=SQLExecutionInput)
+def execute_read_only_sql(query: str) -> str:
+    """Executes SELECT queries against PostgreSQL database using read-only permissions."""
     try:
-        with engine.connect() as conn:
-            result = conn.execute(text(clean_sql))
-            rows = [dict(row._mapping) for row in result.fetchall()]
-            return json.dumps({"status": "success", "data": rows[:100]}, default=str)
+        rows = run_read_only(query)
+    except SQLGuardrailError as e:
+        return json.dumps({"error": str(e)})
     except Exception as e:
         return json.dumps({"status": "error", "message": str(e)})
+    return json.dumps({"status": "success", "data": rows}, default=str)

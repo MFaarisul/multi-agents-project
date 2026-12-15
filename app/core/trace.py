@@ -2,6 +2,7 @@
 Emits one combined log line per graph node (total duration + chronological
 breakdown of the LLM calls and tool runs inside it), plus a final arrow
 summary:  input -> supervisor (2.31s) -> … -> output | total 17.59s
+(parallel branches are bracketed: [insight (1.9s) ∥ visualization (1.2s)])
 """
 
 import logging
@@ -18,9 +19,11 @@ KNOWN_NODES = {
     "qa_rag",
     "supervisor_evaluator",
     "text_to_sql",
-    "smalltalk",
+    "insight",
+    "visualization",
     "synthesis",
 }
+PARALLEL_NODES = {"insight", "visualization"}
 
 
 def _model_name(serialized: dict[str, Any] | None, metadata: dict[str, Any] | None) -> str:
@@ -198,5 +201,12 @@ class LLMTraceHandler(BaseCallbackHandler):
         """Log the arrow summary line. Call after the graph run completes."""
         if not self.node_timings:
             return
-        parts = [f"{name} ({secs:.2f}s)" for name, secs in self.node_timings]
+        parts: list[str] = []
+        for name, secs in self.node_timings:
+            part = f"{name} ({secs:.2f}s)"
+            # Nodes that ran concurrently are shown side by side.
+            if parts and name in PARALLEL_NODES and parts[-1].split(" ")[0] in PARALLEL_NODES:
+                parts[-1] = f"[{parts[-1]} ∥ {part}]"
+            else:
+                parts.append(part)
         logger.info("input -> %s -> output | total %.2fs", " -> ".join(parts), total_seconds)

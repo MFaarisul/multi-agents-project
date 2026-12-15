@@ -32,18 +32,6 @@ logger = logging.getLogger(__name__)
 SUPPORTED_EXTENSIONS = ("*.pdf", "*.txt", "*.md")
 
 
-def _strip_gateway_noise(text: str) -> str:
-    """Drop gateway-injected notice lines."""
-    _GATEWAY_NOISE = ("Karpathy", "multica-ai", "karpathy-skills")
-    lines = [
-        line
-        for line in (text or "").splitlines()
-        if not any(marker in line for marker in _GATEWAY_NOISE)
-        and not line.strip().startswith("💡")
-    ]
-    return "\n".join(lines).strip()
-
-
 def _build_converter() -> DocumentConverter:
     pipeline_options = PdfPipelineOptions()
     pipeline_options.do_ocr = True
@@ -91,13 +79,13 @@ def _generate_caption(image_path: str) -> str | None:
             max_tokens=2000,
             extra_body={"enable_thinking": False},
         )
-        caption = _strip_gateway_noise(response.choices[0].message.content)
+        caption = (response.choices[0].message.content or "").strip()
 
         if caption:
             return caption
 
         logger.warning(
-            "VLM caption empty or noise-only for %s.",
+            "VLM caption empty for %s.",
             os.path.basename(image_path),
         )
     except Exception as e:
@@ -140,6 +128,7 @@ def run_ingestion():
     images_dir = os.path.join(base_dir, "temp_storage", "rag_images")
 
     # Remove stale images from previous runs
+    os.makedirs(images_dir, exist_ok=True)
     for filename in os.listdir(images_dir):
         if filename.endswith(".png"):
             os.remove(os.path.join(images_dir, filename))
@@ -246,6 +235,9 @@ def run_ingestion():
             meta["headings"] = " > ".join(headings) if headings else ""
             metadatas.append(meta)
 
+        if not ids:
+            logger.warning("%s produced no text chunks.", filename)
+            continue
         collection.add(
             ids=ids,
             documents=documents,
