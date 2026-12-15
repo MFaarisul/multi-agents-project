@@ -23,7 +23,9 @@ class SystemState(TypedDict):
     # Retrieval (qa_rag)
     business_rules: Optional[str]
     retrieved_docs: Optional[List[str]]
-    retrieved_images: Optional[List[str]]
+    retrieved_images: Optional[List[str]]   # candidate figures from retrieval
+    image_captions: Dict[str, str]          # filename -> VLM caption
+    shown_images: List[str]                 # figures synthesis embedded in the answer
 
     # Text-to-SQL
     sql_strategy: Optional[Literal["semantic", "freeform"]]

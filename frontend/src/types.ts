@@ -87,6 +87,5 @@ export interface ChatResult {
 export type StreamEvent =
   | { status: "node_started" | "node_completed"; node: string }
   | { status: "dashboard_actions"; actions: DashboardAction[] }
-  | { status: "images"; images: string[] }
   | { status: "completed"; result: ChatResult }
   | { status: "error"; message: string };

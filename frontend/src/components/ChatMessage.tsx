@@ -13,7 +13,6 @@ export interface ChatMsg {
   text?: string;
   nodes: Record<string, NodeStatus>;
   actions?: DashboardAction[];
-  images?: string[];
   result?: ChatResult;
   error?: string;
   pending?: boolean;
@@ -38,12 +37,6 @@ export default function ChatMessage({ msg, labels, onAsk }: Props) {
 
   const r = msg.result;
   const showChart = r?.chart_spec && r.data?.length;
-  // Figures the answer did not reference inline are shown only for document
-  // answers; on data answers the closest report figures are usually unrelated.
-  const extraImages =
-    r && !r.data?.length
-      ? (r.images ?? []).filter((url) => !r.final_response?.includes(url))
-      : [];
 
   const pinChart = () => {
     if (!r?.chart_spec || !r.data) return;
@@ -108,16 +101,6 @@ export default function ChatMessage({ msg, labels, onAsk }: Props) {
               </li>
             ))}
           </ul>
-        </div>
-      )}
-
-      {extraImages.length > 0 && (
-        <div className="mt-3 grid grid-cols-2 gap-2">
-          {extraImages.map((url) => (
-            <a key={url} href={url} target="_blank" rel="noreferrer">
-              <img src={url} alt="Retrieved figure" className="rounded-lg border border-slate-200" />
-            </a>
-          ))}
         </div>
       )}
 

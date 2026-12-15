@@ -113,3 +113,22 @@ async def test_graph_runs_insight_and_visualization_before_synthesis(monkeypatch
     result = await graph.ainvoke({"messages": [HumanMessage(content="q")], "user_query": "q"})
     assert result["final_response"] == "h|bar"
     assert set(calls[4:6]) == {"insight", "visualization"} and calls[-1] == "synthesis"
+
+
+# ── Figure selection ─────────────────────────────────────────────────────────
+
+def test_embed_figure_links_shows_only_referenced_known_figure():
+    from app.agents.synthesis import _embed_figure_links
+
+    text = "Board → CEO [figure: org.png] and also [figure: chart.png] [figure: invented.png]"
+    answer, shown = _embed_figure_links(text, ["org.png", "chart.png"])
+    assert shown == ["org.png"]                      # at most one figure
+    assert "/api/v1/rag-images/org.png" in answer
+    assert "chart.png" not in answer and "invented.png" not in answer
+
+
+def test_embed_figure_links_no_marker_means_no_figure():
+    from app.agents.synthesis import _embed_figure_links
+
+    answer, shown = _embed_figure_links("You ran **191** campaigns.", ["chart.png"])
+    assert shown == [] and answer == "You ran **191** campaigns."

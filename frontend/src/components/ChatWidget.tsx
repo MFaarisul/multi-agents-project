@@ -56,8 +56,6 @@ export default function ChatWidget({ labels }: { labels: Record<string, string> 
         } else if (ev.status === "dashboard_actions") {
           applyActions(ev.actions);
           patch(id, (m) => ({ ...m, actions: ev.actions }));
-        } else if (ev.status === "images") {
-          patch(id, (m) => ({ ...m, images: ev.images }));
         } else if (ev.status === "completed") {
           patch(id, (m) => ({ ...m, result: ev.result, pending: false }));
         } else if (ev.status === "error") {

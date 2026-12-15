@@ -26,7 +26,8 @@ Filters that could not be applied to this data: {ignored}
 RAG / business-rule context:
 {rag_context}
 
-Retrieved images (filenames): {images}
+Candidate figures (filename: what the figure shows):
+{images}
 
 Recent conversation:
 {history}
@@ -38,9 +39,14 @@ User query:
 _COMMON_RULES = """Answer exactly what the user asked — do not pad with background context.
 If the SQL data is an empty list ([]), do NOT mention missing database records —
 answer from the RAG context alone. If filters could not be applied, say so in one short clause.
-Figure references: when a listed image is relevant, place the marker
-[figure: filename.png] inline exactly where the figure belongs (use ONLY filenames
-from "Retrieved images"). Never invent numbers that are not in the data or findings.
+Figures: by default show NO figure. Show one only when the user asks to see a chart,
+diagram or figure, or asks what something looks like (e.g. an org chart or process),
+AND a candidate's description matches that exact subject. Never show a figure for a
+question answered by a number, a definition or a policy statement. To show one, place
+the marker [figure: filename.png] where it belongs (ONLY filenames from the candidates),
+at most one figure. When you show a figure, also describe its key content in words
+using its description — never say the context lacks detail the description provides.
+Never invent numbers that are not in the data or findings.
 """
 
 SYNTHESIS_PROMPT_TEXT = (
@@ -88,13 +94,26 @@ _PROMPTS = {
 _IMAGE_LINK_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 
 
-def _embed_figure_links(text: str, image_files: List[str]) -> str:
-    """Replace exact [figure: name] markers with markdown image links; strip
-    any marker that does not match a retrieved image (no hallucinated links)."""
-    cleaned = text or ""
+MAX_FIGURES = 1
+
+
+def _embed_figure_links(text: str, image_files: List[str]) -> tuple[str, List[str]]:
+    """Replace [figure: name] markers with markdown image links and return the
+    figures actually shown. Markers for unknown files (hallucinated) and any
+    beyond MAX_FIGURES are stripped."""
+    cleaned, shown = text or "", []
     for name in image_files or []:
-        cleaned = cleaned.replace(f"[figure: {name}]", f"![Figure](/api/v1/rag-images/{name})")
-    return re.sub(r"\[figure:\s*[^\]]+\]\s*", "", cleaned).strip()
+        marker = f"[figure: {name}]"
+        if marker in cleaned and len(shown) < MAX_FIGURES:
+            cleaned = cleaned.replace(marker, f"![Figure](/api/v1/rag-images/{name})", 1)
+            shown.append(name)
+    return re.sub(r"\[figure:\s*[^\]]+\]\s*", "", cleaned).strip(), shown
+
+
+def _figures_text(captions: dict[str, str]) -> str:
+    if not captions:
+        return "none"
+    return "\n".join(f"- {name}: {' '.join(cap.split())[:400]}" for name, cap in captions.items())
 
 
 def _markdown_to_plain(text: str) -> str:
@@ -124,7 +143,10 @@ async def node(state: SystemState) -> dict:
     query = state["user_query"]
     data = state.get("retrieved_data") or []
     output_mode = state.get("output_mode") or "concise_text"
-    images = state.get("retrieved_images") or []
+    captions = state.get("image_captions") or {
+        name: "" for name in state.get("retrieved_images") or []
+    }
+    images = list(captions)
 
     prompt = _PROMPTS.get(output_mode, SYNTHESIS_PROMPT_TEXT).format(
         row_count=len(data),
@@ -132,13 +154,13 @@ async def node(state: SystemState) -> dict:
         insights=_insights_text(state.get("insights")),
         ignored=", ".join(state.get("ignored_filters") or []) or "none",
         rag_context=state.get("business_rules") or "None",
-        images=", ".join(images) or "none",
+        images=_figures_text(captions),
         history=format_history(state.get("messages", [])),
         query=query,
     )
     ai_response = await get_llm().ainvoke([{"role": "user", "content": prompt}])
-    answer = _embed_figure_links(ai_response.content, images)
-    update: dict = {"final_response": answer}
+    answer, shown = _embed_figure_links(ai_response.content, images)
+    update: dict = {"final_response": answer, "shown_images": shown}
 
     if output_mode == "markdown_table" and data:
         update["final_response"] = f"{answer}\n\n{_data_to_markdown(data)}"

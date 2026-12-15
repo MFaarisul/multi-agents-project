@@ -54,6 +54,8 @@ def _initial_state(payload: MessageRequest) -> dict:
         "business_rules": None,
         "retrieved_docs": None,
         "retrieved_images": [],
+        "image_captions": {},
+        "shown_images": [],
         "sql_strategy": None,
         "semantic_query": None,
         "ignored_filters": [],
@@ -85,7 +87,7 @@ def _response(thread_id: str, state: dict) -> MessageResponse:
         insights=state.get("insights"),
         follow_up_questions=state.get("follow_up_questions") or [],
         dashboard_actions=state.get("dashboard_actions") or [],
-        images=_image_urls(state.get("retrieved_images") or []) or None,
+        images=_image_urls(state.get("shown_images") or []) or None,
     )
 
 
@@ -154,8 +156,6 @@ async def stream_query(payload: MessageRequest):
                     continue
                 if name == "supervisor" and output.get("dashboard_actions"):
                     yield _sse({"status": "dashboard_actions", "actions": output["dashboard_actions"]})
-                elif name == "qa_rag" and output.get("retrieved_images"):
-                    yield _sse({"status": "images", "images": _image_urls(output["retrieved_images"])})
 
             final = await graph.aget_state(config)
             yield _sse({"status": "completed", "result": _response(thread_id, final.values).model_dump()})
